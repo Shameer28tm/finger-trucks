@@ -9,14 +9,20 @@ const HAND_MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmar
 const CFG = {
   pinchOn: 0.045,          // thumb tip <-> index tip (normalized) to start a pinch
   pinchOff: 0.06,          // hysteresis so the pinch doesn't flicker
-  maxSpeed: 0.3,           // m/s (toy-car scale)
-  accel: 2.5, brake: 4.5,  // lerp rates
-  turnRate: 2.2,           // rad/s at full lock
+  steerDeadzone: 0.15,     // ±15% of screen width around the centre = drive dead straight
+  maxSpeed: 0.3,           // m/s at 1.0× size (scales with size)
+  accel: 2.5,              // lerp rate towards cruising speed
+  brakeFist: 14,           // fist: near-instant stop
+  coast: 2.5,              // any other pose: roll to a stop
+  turnRate: 2.2,           // rad/s at full lock and full speed
   gravity: 9.8,
-  flipV0: 2.4,             // launch velocity for the flip (m/s)
+  flipV0: 2.4,             // flip launch velocity (m/s) at 1.0× size
   circleFrames: 25,
-  carScale: 0.065,         // model units -> metres (~36 cm long)
-  camHeight: 0.4,          // virtual-table mode: phone height above the table
+  carScale: 0.065,         // model units -> metres at 1.0× (~36 cm long)
+  sizeMin: 0.5, sizeMax: 2.0,
+  camWidth: 480, camHeight: 360,   // tracking input resolution
+  inferFps: 30,
+  camHeight3D: 0.4,        // camera mode: phone height above the virtual table
   tableDist: 0.6,
   tableSize: [1.2, 0.9],
   floorDrop: 0.72,         // table height above the floor
@@ -26,29 +32,35 @@ const CFG = {
 
 const $ = id => document.getElementById(id);
 const video = $('video'), canvas = $('scene'), cursorEl = $('cursor');
-const lerp = THREE.MathUtils.lerp;
+const { lerp, clamp } = THREE.MathUtils;
 const damp = (rate, dt) => 1 - Math.exp(-rate * dt);   // frame-rate independent lerp factor
 
 let W = innerWidth, H = innerHeight;
-let mode = 'idle';                 // 'idle' | 'camera' | 'ar'
+let mode = 'idle';        // 'idle' | 'camera' | 'ar'
+let phase = 'intro';      // 'intro' | 'setup' (size + position) | 'play' (anchored, gestures on)
 const isTouch = matchMedia('(pointer: coarse)').matches;
 let facing = isTouch ? 'environment' : 'user';
 let mirrored = false;
+
+// Scratch objects reused every frame (no per-frame garbage)
+const _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3(), _f = new THREE.Vector3();
+const _ndc = new THREE.Vector2(), _hit = new THREE.Vector3();
 
 // =====================================================================
 // Renderer + scene
 // =====================================================================
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(window.devicePixelRatio);     // native resolution
+const pixelRatio = () => Math.min(window.devicePixelRatio || 1, 2);   // 3× screens cost ~2× the GPU for no visible gain
+renderer.setPixelRatio(pixelRatio());
 renderer.setSize(W, H, false);
 renderer.setClearColor(0x000000, 0);
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(60, W / H, 0.01, 60);
-camera.position.set(0, CFG.camHeight, 0);
+camera.position.set(0, CFG.camHeight3D, 0);   // fixed world position; only its rotation follows the phone
 scene.add(camera);
 
-// Match a phone camera: ~60° across the narrow side of the screen (portrait or landscape)
+// Match a phone camera: ~60° across the narrow side of the screen
 function fitCamera() {
   const aspect = W / H;
   const narrow = THREE.MathUtils.degToRad(60);
@@ -65,7 +77,7 @@ scene.add(sun);
 
 // ---------------------------------------------------------------------
 // Surfaces the car can stand on (downward-raycast targets)
-//   camera mode: a virtual table + floor placed in front of the phone
+//   camera mode: a virtual table + floor, fixed in world space
 //   AR mode:     a map of small patches built from WebXR hit-test results
 // ---------------------------------------------------------------------
 const surfaceMat = new THREE.MeshBasicMaterial({ visible: false, side: THREE.DoubleSide });
@@ -100,10 +112,9 @@ reticle.visible = false;
 scene.add(reticle);
 
 // =====================================================================
-// The truck: car (position + yaw) -> pivot (flip) -> model
+// The truck: car (world position + yaw) -> pivot (flip) -> model
 // =====================================================================
 const WHEEL_R = 1.1, WHEEL_W = 0.9, AXLE_X = 1.9, TRACK_Z = 1.55;
-const PIVOT_H = 2.0 * CFG.carScale;   // flip around the body's centre
 
 function buildModel() {
   const M = (color, o = {}) => new THREE.MeshStandardMaterial({ color, ...o });
@@ -187,18 +198,15 @@ function buildModel() {
 }
 
 const { model, body, wheels } = buildModel();
-model.scale.setScalar(CFG.carScale);
 model.rotation.y = -Math.PI / 2;     // model faces +X; the car drives along +Z (translateZ)
-model.position.y = -PIVOT_H;
 const pivot = new THREE.Group();
-pivot.position.y = PIVOT_H;
 pivot.add(model);
 const car = new THREE.Group();
 car.add(pivot);
 car.visible = false;
 scene.add(car);
 
-// Soft blob shadow that stays on the ground while the car is in the air
+// Soft blob shadow (unit = model units, scaled with the truck)
 const shadow = (() => {
   const c = document.createElement('canvas');
   c.width = c.height = 128;
@@ -208,7 +216,7 @@ const shadow = (() => {
   grd.addColorStop(1, 'rgba(0,0,0,0)');
   g.fillStyle = grd;
   g.fillRect(0, 0, 128, 128);
-  const m = new THREE.Mesh(new THREE.PlaneGeometry(8.4 * CFG.carScale, 5.2 * CFG.carScale).rotateX(-Math.PI / 2),
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(8.4, 5.2).rotateX(-Math.PI / 2),
     new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false }));
   m.renderOrder = -1;
   m.visible = false;
@@ -216,69 +224,104 @@ const shadow = (() => {
   return m;
 })();
 
+// ---------------------------------------------------------------------
+// Size (0.5× – 2.0×), applied live
+// ---------------------------------------------------------------------
+let sizeMul = 1;
+let S = CFG.carScale;   // metres per model unit at the current size
+
+function applySize(mul) {
+  sizeMul = clamp(mul, CFG.sizeMin, CFG.sizeMax);
+  S = CFG.carScale * sizeMul;
+  model.scale.setScalar(S);
+  const pivotH = 2.0 * S;           // flip around the body's centre
+  pivot.position.y = pivotH;
+  model.position.y = -pivotH;
+  $('sizeVal').textContent = `${sizeMul.toFixed(2)}×`;
+  $('sizeSlider').value = sizeMul;
+  for (const b of document.querySelectorAll('[data-size]')) {
+    b.classList.toggle('active', Math.abs(+b.dataset.size - sizeMul) < 0.01);
+  }
+  try { localStorage.setItem('truckSize', sizeMul); } catch { /* private mode */ }
+}
+applySize(parseFloat(localStorage.getItem('truckSize')) || 1);
+
 // =====================================================================
 // Car state + physics
 // =====================================================================
 const st = {
   placed: false, speed: 0, steer: 0, vy: 0, airborne: false,
   flipping: false, flipT: 0, flipDur: 1, grabbed: false, grabPlaneY: 0,
-  grabOffset: new THREE.Vector3(), groundY: 0, home: null, t: 0,
-  susp: 0, suspV: 0,
+  grabOffset: new THREE.Vector3(), groundY: 0, t: 0, susp: 0, suspV: 0,
+  hasHome: false, homePos: new THREE.Vector3(), homeYaw: 0,
 };
 
 const rayDown = new THREE.Raycaster();
+rayDown.far = 30;
 const DOWN = new THREE.Vector3(0, -1, 0);
-const tmpV = new THREE.Vector3();
+const hitList = [];
 
 // Highest surface directly below the car (a little above its base so it can mount small steps)
 function groundBelow() {
-  rayDown.set(tmpV.copy(car.position).setY(car.position.y + 0.03), DOWN);
-  rayDown.far = 30;
-  const hits = rayDown.intersectObjects(surfaceList(), false);
-  return hits.length ? hits[0].point.y : null;
+  rayDown.set(_v1.copy(car.position).setY(car.position.y + 0.03 * sizeMul), DOWN);
+  hitList.length = 0;
+  rayDown.intersectObjects(surfaceList(), false, hitList);
+  return hitList.length ? hitList[0].point.y : null;
 }
 
+// Set the car's world anchor. Nothing else ever moves it except driving, dragging and gravity.
 function placeCar(pos, yaw) {
   car.position.copy(pos);
   car.rotation.set(0, yaw, 0);
   pivot.rotation.set(0, 0, 0);
-  Object.assign(st, { placed: true, speed: 0, steer: 0, vy: 0, airborne: false, flipping: false, grabbed: false, groundY: pos.y, susp: 0, suspV: 0 });
-  st.home = { pos: pos.clone(), yaw };
+  st.placed = true;
+  st.speed = st.steer = st.vy = st.susp = st.suspV = 0;
+  st.airborne = st.flipping = st.grabbed = false;
+  st.groundY = pos.y;
+  st.homePos.copy(pos);
+  st.homeYaw = yaw;
+  st.hasHome = true;
   car.visible = shadow.visible = true;
 }
 
-// Heading that points the car away from the camera
+// Horizontal heading of a camera (writes into _f), as a yaw that points the car away from it
 function cameraYaw(cam) {
-  const f = new THREE.Vector3();
-  cam.getWorldDirection(f);
-  f.y = 0;
-  if (f.lengthSq() < 1e-4) f.set(0, 0, -1);
-  f.normalize();
-  return { f, yaw: Math.atan2(f.x, f.z) };
+  cam.getWorldDirection(_f);
+  _f.y = 0;
+  if (_f.lengthSq() < 1e-4) _f.set(0, 0, -1);
+  _f.normalize();
+  return Math.atan2(_f.x, _f.z);
 }
 
 function startFlip() {
+  const v0 = CFG.flipV0 * Math.sqrt(sizeMul);
   st.airborne = true;
   st.flipping = true;
-  st.vy = CFG.flipV0;
+  st.vy = v0;
   st.flipT = 0;
-  st.flipDur = 2 * CFG.flipV0 / CFG.gravity;
+  st.flipDur = 2 * v0 / CFG.gravity;
 }
 
 const ease = x => x * x * (3 - 2 * x);
 
-function updateCar(dt) {
+function updateCar(dt, controls) {
   if (!st.placed) return;
   st.t += dt;
+  const maxSpeed = CFG.maxSpeed * sizeMul;
+  const g = controls && hand.present ? hand.gesture : 'none';
 
-  // --- inputs (smoothed) ---
-  const driving = hand.present && hand.gesture === 'drive';
-  const targetSpeed = driving ? CFG.maxSpeed : 0;
-  st.speed = lerp(st.speed, targetSpeed, damp(targetSpeed > st.speed ? CFG.accel : CFG.brake, dt));
-  st.steer = lerp(st.steer, hand.present && !hand.pinch ? hand.steer : 0, damp(8, dt));
+  // --- throttle: open palm drives, fist stops hard, anything else rolls to a stop ---
+  if (g === 'drive') st.speed = lerp(st.speed, maxSpeed, damp(CFG.accel, dt));
+  else st.speed = lerp(st.speed, 0, damp(g === 'brake' ? CFG.brakeFist : CFG.coast, dt));
+  if (g !== 'drive' && st.speed < (g === 'brake' ? 0.02 : 0.003) * sizeMul) st.speed = 0;
+
+  // --- steering: zero unless the hand is outside the centre deadzone ---
+  const targetSteer = g === 'none' || g === 'pinch' ? 0 : hand.steer;
+  st.steer = lerp(st.steer, targetSteer, damp(10, dt));
+  if (targetSteer === 0 && Math.abs(st.steer) < 0.02) st.steer = 0;   // snap: dead straight
 
   // --- pinch: hold & drag along the surface plane ---
-  if (hand.pinch && hand.present && !st.airborne) {
+  if (g === 'pinch' && !st.airborne) {
     const hit = screenToPlane(hand.pinchPt, st.grabbed ? st.grabPlaneY : st.groundY);
     if (hit) {
       if (!st.grabbed) {
@@ -289,7 +332,7 @@ function updateCar(dt) {
       const k = damp(12, dt);
       car.position.x = lerp(car.position.x, hit.x + st.grabOffset.x, k);
       car.position.z = lerp(car.position.z, hit.z + st.grabOffset.z, k);
-      car.position.y = lerp(car.position.y, st.grabPlaneY + 0.03, k);
+      car.position.y = lerp(car.position.y, st.grabPlaneY + 0.03 * sizeMul, k);
       st.speed = 0;
     }
   } else if (st.grabbed) {
@@ -299,18 +342,22 @@ function updateCar(dt) {
   }
 
   if (!st.grabbed) {
-    // --- steering + forward drive ---
-    const speedFrac = st.speed / CFG.maxSpeed;
-    car.rotation.y -= st.steer * CFG.turnRate * dt * (0.25 + 0.75 * speedFrac);
-    car.translateZ(st.speed * dt);
-    for (const w of wheels) w.rotation.z -= (st.speed * dt) / (WHEEL_R * CFG.carScale);
+    // --- steering + forward drive (a real car only turns while moving) ---
+    if (st.steer !== 0 && st.speed > 0) {
+      car.rotation.y -= st.steer * CFG.turnRate * dt * (st.speed / maxSpeed);
+    }
+    if (st.speed > 0) {
+      car.translateZ(st.speed * dt);
+      const spin = (st.speed * dt) / (WHEEL_R * S);
+      for (let i = 0; i < wheels.length; i++) wheels[i].rotation.z -= spin;
+    }
 
     // --- ground / gravity (downward raycast) ---
-    const g = groundBelow();
-    if (g === null) {
+    const ground = groundBelow();
+    if (ground === null) {
       // Camera mode: off every surface -> keep falling. AR: unscanned area -> hold height.
       if (mode !== 'ar' && !st.airborne) { st.airborne = true; st.vy = 0; }
-    } else if (!st.airborne && car.position.y - g > 0.01) {
+    } else if (!st.airborne && car.position.y - ground > 0.01) {
       st.airborne = true;          // drove off an edge
       st.vy = 0;
     }
@@ -323,10 +370,10 @@ function updateCar(dt) {
         st.flipT += dt;
         pivot.rotation.x = -Math.PI * 2 * ease(Math.min(st.flipT / st.flipDur, 1));   // backflip
       } else {
-        pivot.rotation.x = lerp(pivot.rotation.x, THREE.MathUtils.clamp(-st.vy * 0.12, 0, 0.5), damp(6, dt)); // nose dips
+        pivot.rotation.x = lerp(pivot.rotation.x, clamp(-st.vy * 0.12, 0, 0.5), damp(6, dt)); // nose dips
       }
 
-      const floorY = g ?? (mode === 'ar' ? st.groundY : -Infinity);
+      const floorY = ground ?? (mode === 'ar' ? st.groundY : -Infinity);
       if (car.position.y <= floorY && st.vy < 0) {
         car.position.y = floorY;
         st.groundY = floorY;
@@ -340,30 +387,30 @@ function updateCar(dt) {
           pivot.rotation.x = 0;
         }
       }
-    } else if (g !== null) {
-      car.position.y = g;
-      st.groundY = g;
+    } else if (ground !== null) {
+      car.position.y = ground;
+      st.groundY = ground;
       pivot.rotation.x = lerp(pivot.rotation.x, 0, damp(10, dt));
     }
 
     // Fell out of the world: bring it back
-    if (st.home && car.position.y < st.home.pos.y - 4) placeCar(st.home.pos, st.home.yaw);
+    if (st.hasHome && car.position.y < st.homePos.y - 4) placeCar(st.homePos, st.homeYaw);
   }
 
   // --- suspension: driving bounce + landing spring (model units) ---
   st.suspV += (-140 * st.susp - 11 * st.suspV) * dt;
   st.susp += st.suspV * dt;
-  const k = st.speed / CFG.maxSpeed;
+  const k = st.speed / maxSpeed;
   body.position.y = st.susp + (Math.sin(st.t * 18) * 0.05 + Math.sin(st.t * 7.4) * 0.04) * k;
   body.rotation.x = Math.sin(st.t * 8.6) * 0.02 * k - st.steer * 0.05 * k;   // lean into turns
-  body.rotation.z = -0.03 * (targetSpeed - st.speed) / CFG.maxSpeed;        // squat/dive
+  body.rotation.z = g === 'brake' ? -0.04 * k : 0;                          // nose dive on hard brake
 
   // --- shadow on the ground under the car ---
   shadow.position.set(car.position.x, st.groundY + 0.002, car.position.z);
   shadow.rotation.y = car.rotation.y;
   const h = Math.max(0, car.position.y - st.groundY);
-  shadow.material.opacity = THREE.MathUtils.clamp(1 - h * 3, 0.15, 1);
-  shadow.scale.setScalar(1 + h * 1.5);
+  shadow.material.opacity = clamp(1 - h * 3 / sizeMul, 0.15, 1);
+  shadow.scale.setScalar(S * (1 + h * 1.5 / sizeMul));
 }
 
 // =====================================================================
@@ -380,143 +427,201 @@ function viewCamera() {
   return camera;
 }
 
-// pt = { cx, y }: canvas-space pixel (un-mirrored)
+// pt = { cx, y }: canvas-space pixel (un-mirrored). Returns the shared _hit vector or null.
 function screenToPlane(pt, planeY) {
-  if (!pt) return null;
+  if (!pt.valid) return null;
   const cam = viewCamera();
   cam.updateMatrixWorld();
-  pickRay.setFromCamera(new THREE.Vector2(pt.cx / W * 2 - 1, -(pt.y / H) * 2 + 1), cam);
+  pickRay.setFromCamera(_ndc.set(pt.cx / W * 2 - 1, -(pt.y / H) * 2 + 1), cam);
   groundPlane.constant = -planeY;
-  return pickRay.ray.intersectPlane(groundPlane, new THREE.Vector3());
+  return pickRay.ray.intersectPlane(groundPlane, _hit);
 }
 
 // =====================================================================
 // Hand tracking + gestures
 // =====================================================================
-let landmarker = null;
-let lastVideoTime = -1;
+let landmarker = null, landmarkerLoading = null;
 
 const hand = {
   present: false, lastSeen: 0, gesture: 'none', pinch: false, steer: 0,
-  tip: null, pinchPt: null, trail: [], flipUntil: 0, flipCooldown: 0,
+  tip: { x: 0, y: 0, cx: 0, valid: false },
+  pinchPt: { x: 0, y: 0, cx: 0, valid: false },
+  flipUntil: 0, flipCooldown: 0,
 };
+const _raw = { x: 0, y: 0, cx: 0 };
 
-async function loadHandTracker() {
-  setHint('Loading hand tracking…');
-  try {
-    const { FilesetResolver, HandLandmarker } = await import(`${MP_BASE}/vision_bundle.mjs`);
-    const fileset = await FilesetResolver.forVisionTasks(`${MP_BASE}/wasm`);
-    const create = delegate => HandLandmarker.createFromOptions(fileset, {
-      baseOptions: { modelAssetPath: HAND_MODEL, delegate },
-      runningMode: 'VIDEO',
-      numHands: 1,
-      minHandDetectionConfidence: 0.5,
-      minHandPresenceConfidence: 0.5,
-      minTrackingConfidence: 0.5,
-    });
-    landmarker = await create('GPU').catch(() => create('CPU'));
-    setHint('');
-  } catch (err) {
-    console.error(err);
-    setHint('Hand tracking failed to load. Check your connection and reload.');
-  }
+// Fingertip trail for the circle gesture (ring buffer, no allocations)
+const TR = CFG.circleFrames;
+const trX = new Float32Array(TR), trY = new Float32Array(TR);
+let trN = 0, trI = 0;
+const trailClear = () => { trN = 0; trI = 0; };
+function trailPush(x, y) {
+  trX[trI] = x; trY[trI] = y;
+  trI = (trI + 1) % TR;
+  if (trN < TR) trN++;
 }
 
-// Map a normalized landmark to screen space.
-//   x, y : where it appears on screen (what the user sees)
-//   cx   : canvas-space x for 3D picking (the canvas is mirrored with the video)
-function makeMapper(srcW, srcH, cover) {
-  if (!cover) return (nx, ny) => ({ x: nx * W, y: ny * H, cx: nx * W });
-  const s = Math.max(W / srcW, H / srcH);
-  const dw = srcW * s, dh = srcH * s;
-  const ox = (W - dw) / 2, oy = (H - dh) / 2;
-  return (nx, ny) => {
-    const raw = ox + nx * dw;
-    return { x: mirrored ? W - raw : raw, y: oy + ny * dh, cx: raw };
-  };
+function resetHand() {
+  hand.present = hand.pinch = false;
+  hand.gesture = 'none';
+  hand.steer = 0;
+  hand.tip.valid = hand.pinchPt.valid = false;
+  trailClear();
 }
 
-function handleResult(res, map, now) {
-  const lm = res?.landmarks?.[0];
-  if (!lm) {
-    if (now - hand.lastSeen > 200) {
-      hand.present = false;
-      hand.pinch = false;
-      hand.trail.length = 0;
-      hand.tip = null;
+function loadHandTracker() {
+  landmarkerLoading ??= (async () => {
+    try {
+      const { FilesetResolver, HandLandmarker } = await import(`${MP_BASE}/vision_bundle.mjs`);
+      const fileset = await FilesetResolver.forVisionTasks(`${MP_BASE}/wasm`);
+      const create = delegate => HandLandmarker.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: HAND_MODEL, delegate },
+        runningMode: 'VIDEO',
+        numHands: 1,
+        minHandDetectionConfidence: 0.5,
+        minHandPresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5,
+      });
+      landmarker = await create('GPU').catch(() => create('CPU'));
+    } catch (err) {
+      console.error(err);
+      setHint('Hand tracking failed to load. Check your connection and reload.');
     }
+  })();
+  return landmarkerLoading;
+}
+
+// Normalized landmark -> screen space. x,y = where the user sees it; cx = canvas x for 3D picking.
+const mapP = { cover: true, ox: 0, oy: 0, dw: 1, dh: 1 };
+function setMap(srcW, srcH, cover) {
+  mapP.cover = cover;
+  if (!cover) return;
+  const s = Math.max(W / srcW, H / srcH);
+  mapP.dw = srcW * s; mapP.dh = srcH * s;
+  mapP.ox = (W - mapP.dw) / 2; mapP.oy = (H - mapP.dh) / 2;
+}
+function mapPoint(nx, ny, out) {
+  if (!mapP.cover) { out.x = out.cx = nx * W; out.y = ny * H; return out; }
+  const raw = mapP.ox + nx * mapP.dw;
+  out.cx = raw;
+  out.x = mirrored ? W - raw : raw;
+  out.y = mapP.oy + ny * mapP.dh;
+  return out;
+}
+function smoothInto(dst, src, k) {
+  if (!dst.valid) { dst.x = src.x; dst.y = src.y; dst.cx = src.cx; dst.valid = true; return; }
+  dst.x = lerp(dst.x, src.x, k); dst.y = lerp(dst.y, src.y, k); dst.cx = lerp(dst.cx, src.cx, k);
+}
+
+function handleLandmarks(lm, now) {
+  if (!lm) {
+    if (now - hand.lastSeen > 200) resetHand();
     return;
   }
   hand.present = true;
   hand.lastSeen = now;
 
   const d = (a, b) => Math.hypot(lm[a].x - lm[b].x, lm[a].y - lm[b].y);
+  const extended = (tip, pip) => d(tip, 0) > d(pip, 0) * 1.15;
+  const curled = (tip, pip) => d(tip, 0) < d(pip, 0);
 
-  // Pinch (with hysteresis)
+  const lowerCurled = curled(12, 10) && curled(16, 14) && curled(20, 18);
+  const fist = lowerCurled && curled(8, 6);
+
+  // Pinch (with hysteresis). A fist can bring the thumb near the index tip, so it never counts.
   const pinchD = d(4, 8);
-  hand.pinch = hand.pinch ? pinchD < CFG.pinchOff : pinchD < CFG.pinchOn;
+  hand.pinch = !lowerCurled && (hand.pinch ? pinchD < CFG.pinchOff : pinchD < CFG.pinchOn);
 
   // Open palm: all four fingers straight + thumb out
-  const ext = (tip, pip) => d(tip, 0) > d(pip, 0) * 1.15;
   const palm = d(0, 9);
-  const fingersOut = ext(8, 6) && ext(12, 10) && ext(16, 14) && ext(20, 18);
   const thumbOut = d(4, 9) > d(3, 9) && d(4, 9) > palm * 0.5;
-  const open = fingersOut && thumbOut && !hand.pinch;
+  const open = !hand.pinch && thumbOut && extended(8, 6) && extended(12, 10) && extended(16, 14) && extended(20, 18);
+
+  hand.gesture = hand.pinch ? 'pinch' : open ? 'drive' : fist ? 'brake' : 'idle';
 
   // Smoothed screen positions
-  const tip = map(lm[8].x, lm[8].y);
-  const pp = map((lm[4].x + lm[8].x) / 2, (lm[4].y + lm[8].y) / 2);
-  const sm = (prev, p, k) => prev ? { x: lerp(prev.x, p.x, k), y: lerp(prev.y, p.y, k), cx: lerp(prev.cx, p.cx, k) } : p;
-  hand.tip = sm(hand.tip, tip, 0.6);
-  hand.pinchPt = sm(hand.pinchPt, pp, 0.5);
+  smoothInto(hand.tip, mapPoint(lm[8].x, lm[8].y, _raw), 0.6);
+  smoothInto(hand.pinchPt, mapPoint((lm[4].x + lm[8].x) / 2, (lm[4].y + lm[8].y) / 2, _raw), 0.5);
 
-  // Steering from horizontal hand position (what the user sees)
-  let s = (hand.tip.x / W - 0.5) * 2.4;
-  s = Math.abs(s) < 0.08 ? 0 : s;
-  hand.steer = THREE.MathUtils.clamp(s, -1, 1);
+  // Steering: 0 inside the ±deadzone, then remapped 0..1 out to the screen edge
+  const nx = hand.tip.x / W;
+  const lo = 0.5 - CFG.steerDeadzone, hi = 0.5 + CFG.steerDeadzone;
+  hand.steer = nx < lo ? -clamp((lo - nx) / lo, 0, 1) : nx > hi ? clamp((nx - hi) / (1 - hi), 0, 1) : 0;
 
   // Circle gesture -> flip
+  mapPoint(lm[8].x, lm[8].y, _raw);
   const m = Math.min(W, H);
-  hand.trail.push({ x: tip.x / m, y: tip.y / m });
-  if (hand.trail.length > CFG.circleFrames) hand.trail.shift();
-  if (!hand.pinch && now > hand.flipCooldown && st.placed && !st.airborne && !st.grabbed && isCircle(hand.trail)) {
+  trailPush(_raw.x / m, _raw.y / m);
+  if (!hand.pinch && now > hand.flipCooldown && st.placed && !st.airborne && !st.grabbed && isCircle()) {
     startFlip();
-    hand.trail.length = 0;
+    trailClear();
     hand.flipCooldown = now + 1500;
     hand.flipUntil = now + 900;
   }
-
-  hand.gesture = hand.pinch ? 'pinch' : open ? 'drive' : 'brake';
 }
 
 // Did the fingertip trace a full loop over the last N frames?
-function isCircle(tr) {
-  const n = tr.length;
-  if (n < CFG.circleFrames) return false;
+function isCircle() {
+  if (trN < TR) return false;
   let cx = 0, cy = 0;
-  for (const p of tr) { cx += p.x; cy += p.y; }
-  cx /= n; cy /= n;
-  const rs = tr.map(p => Math.hypot(p.x - cx, p.y - cy));
-  const r = rs.reduce((a, b) => a + b, 0) / n;
+  for (let i = 0; i < TR; i++) { cx += trX[i]; cy += trY[i]; }
+  cx /= TR; cy /= TR;
+  let r = 0;
+  for (let i = 0; i < TR; i++) r += Math.hypot(trX[i] - cx, trY[i] - cy);
+  r /= TR;
   if (r < 0.04) return false;
-  const sd = Math.sqrt(rs.reduce((a, b) => a + (b - r) ** 2, 0) / n);
-  if (sd / r > 0.38) return false;
+  let v = 0;
+  for (let i = 0; i < TR; i++) v += (Math.hypot(trX[i] - cx, trY[i] - cy) - r) ** 2;
+  if (Math.sqrt(v / TR) / r > 0.38) return false;
   let sweep = 0;
-  for (let i = 1; i < n; i++) {
-    let da = Math.atan2(tr[i].y - cy, tr[i].x - cx) - Math.atan2(tr[i - 1].y - cy, tr[i - 1].x - cx);
+  let prev = Math.atan2(trY[trI] - cy, trX[trI] - cx);   // oldest sample
+  for (let k = 1; k < TR; k++) {
+    const i = (trI + k) % TR;
+    const a = Math.atan2(trY[i] - cy, trX[i] - cx);
+    let da = a - prev;
     if (da > Math.PI) da -= Math.PI * 2;
     if (da < -Math.PI) da += Math.PI * 2;
     sweep += da;
+    prev = a;
   }
   return Math.abs(sweep) > Math.PI * 1.7;
 }
 
+// ---------------------------------------------------------------------
+// Inference scheduling (camera mode): driven by new video frames via
+// requestVideoFrameCallback and capped at 30 Hz, separate from the 60 FPS render loop.
+// ---------------------------------------------------------------------
+let lastInfer = 0, rvfcToken = 0, lastVideoTime = -1;
+const hasRVFC = 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
+
+function inferVideoFrame() {
+  if (phase !== 'play' || mode !== 'camera' || !landmarker || video.readyState < 2) return;
+  const now = performance.now();
+  if (now - lastInfer < 1000 / CFG.inferFps - 3) return;
+  lastInfer = now;
+  setMap(video.videoWidth, video.videoHeight, true);
+  const res = landmarker.detectForVideo(video, now);
+  handleLandmarks(res.landmarks?.[0] ?? null, now);
+}
+
+function armVideoCallbacks() {
+  if (!hasRVFC) return;
+  const token = ++rvfcToken;
+  const onFrame = () => {
+    if (token !== rvfcToken || !stream) return;   // camera restarted: retire this loop
+    inferVideoFrame();
+    video.requestVideoFrameCallback(onFrame);
+  };
+  video.requestVideoFrameCallback(onFrame);
+}
+
 // =====================================================================
-// Camera mode: getUserMedia + gyroscope-anchored virtual table
+// Camera mode: getUserMedia + gyroscope-driven camera, world-fixed scene
 // =====================================================================
 let stream = null;
 
 function stopCamera() {
+  rvfcToken++;
   stream?.getTracks().forEach(t => t.stop());
   stream = null;
   video.srcObject = null;
@@ -526,7 +631,11 @@ async function startCamera() {
   stopCamera();
   stream = await navigator.mediaDevices.getUserMedia({
     audio: false,
-    video: { facingMode: { ideal: facing }, width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 60 } },
+    video: {
+      facingMode: { ideal: facing },
+      width: { ideal: CFG.camWidth }, height: { ideal: CFG.camHeight },
+      frameRate: { ideal: 30 },
+    },
   });
   video.srcObject = stream;
   await video.play();
@@ -535,17 +644,30 @@ async function startCamera() {
   video.classList.toggle('mirror', mirrored);
   canvas.classList.toggle('mirror', mirrored);
   lastVideoTime = -1;
+  armVideoCallbacks();
 }
 
-// DeviceOrientation -> camera quaternion (same maths as three's old DeviceOrientationControls)
-let orientation = null;
-addEventListener('deviceorientation', e => { if (e.alpha !== null) orientation = e; });
+// --- Device orientation -> camera rotation only (the scene never moves) ---
+// Some Android builds only fire `deviceorientationabsolute`; iOS only `deviceorientation`.
+// Use whichever delivers data first and stick with it so the heading reference never jumps.
+let orientation = null, orientSource = null, orientStamp = 0;
+function onOrientation(e, source) {
+  if (e.alpha === null || e.beta === null) return;
+  if (orientSource && orientSource !== source) return;
+  orientSource = source;
+  orientation = e;
+  orientStamp = performance.now();
+}
+addEventListener('deviceorientation', e => onOrientation(e, 'relative'));
+addEventListener('deviceorientationabsolute', e => onOrientation(e, 'absolute'));
+
 const zee = new THREE.Vector3(0, 0, 1);
 const eulerO = new THREE.Euler();
 const q0 = new THREE.Quaternion();
 const q1 = new THREE.Quaternion(-Math.sqrt(0.5), 0, 0, Math.sqrt(0.5));   // camera looks out the back
 const qFront = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI);
 const qDefault = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.62, 0, 0));
+const DEG = THREE.MathUtils.DEG2RAD;
 
 async function requestGyro() {
   try {
@@ -560,24 +682,23 @@ function updateGyroCamera() {
     camera.quaternion.copy(qDefault);
     return;
   }
-  const deg = THREE.MathUtils.DEG2RAD;
-  const screenAngle = (screen.orientation?.angle ?? window.orientation ?? 0) * deg;
-  eulerO.set(orientation.beta * deg, orientation.alpha * deg, -orientation.gamma * deg, 'YXZ');
+  const screenAngle = (screen.orientation?.angle ?? window.orientation ?? 0) * DEG;
+  eulerO.set(orientation.beta * DEG, orientation.alpha * DEG, -orientation.gamma * DEG, 'YXZ');
   camera.quaternion.setFromEuler(eulerO).multiply(q1).multiply(q0.setFromAxisAngle(zee, -screenAngle));
   if (facing === 'user') camera.quaternion.multiply(qFront);
 }
 
-// Put the virtual table in front of wherever the phone is pointing and land the car on it
-function placeVirtual() {
-  updateGyroCamera();
+// Put the virtual table (and the truck on it) in front of where the phone points.
+// Called every frame during setup, then once on Start; afterwards the scene stays fixed in world space.
+function anchorVirtual() {
   camera.updateMatrixWorld();
-  const { f, yaw } = cameraYaw(camera);
-  const c = camera.position.clone().addScaledVector(f, CFG.tableDist).setY(0);
-  table.position.copy(c);
+  const yaw = cameraYaw(camera);
+  _v2.copy(camera.position).addScaledVector(_f, CFG.tableDist).setY(0);
+  table.position.copy(_v2);
   table.rotation.y = yaw;
-  floor.position.set(c.x, -CFG.floorDrop, c.z);
+  floor.position.set(_v2.x, -CFG.floorDrop, _v2.z);
   virtualSurfaces.updateMatrixWorld(true);
-  placeCar(c, yaw);
+  placeCar(_v2, yaw);
 }
 
 // =====================================================================
@@ -614,14 +735,9 @@ async function startAR() {
   st.placed = false;
   car.visible = shadow.visible = false;
   virtualSurfaces.visible = false;
-  $('switchBtn').disabled = true;
   $('arBtn').textContent = 'Exit AR';
-  setHint('Move your phone to scan a table, then tap to place the truck.<br>Scan the floor too so it can drop off the edge.');
-
-  session.addEventListener('select', () => {
-    if (!st.placed && arHitValid) placeOnReticle();
-  });
   session.addEventListener('end', onAREnd);
+  enterSetup();
 }
 
 async function onAREnd() {
@@ -632,19 +748,15 @@ async function onAREnd() {
   renderer.xr.enabled = false;
   mode = 'camera';
   virtualSurfaces.visible = true;
-  $('switchBtn').disabled = false;
   $('arBtn').textContent = 'Enter AR';
-  setHint('');
   onResize();
   try { await startCamera(); } catch (e) { setHint(e.message); }
-  placeVirtual();
+  enterSetup();
 }
 
 function placeOnReticle() {
-  const p = new THREE.Vector3().setFromMatrixPosition(reticle.matrix);
-  const { yaw } = cameraYaw(viewCamera());
-  placeCar(p, yaw);
-  setHint('');
+  _v2.setFromMatrixPosition(reticle.matrix);
+  placeCar(_v2, cameraYaw(viewCamera()));
 }
 
 function clearPatches() {
@@ -654,7 +766,8 @@ function clearPatches() {
 
 function addPatch(x, y, z) {
   const s = CFG.patchSize;
-  const key = `${Math.round(x / s)},${Math.round(z / s)}`;
+  const ix = Math.round(x / s), iz = Math.round(z / s);
+  const key = ix * 100003 + iz;
   const existing = patchIndex.get(key);
   if (existing) {
     // Same height: refine. Very different: the newest observation wins.
@@ -664,35 +777,31 @@ function addPatch(x, y, z) {
   }
   if (patchIndex.size >= CFG.maxPatches) return;
   const m = new THREE.Mesh(patchGeo, surfaceMat);
-  m.position.set(Math.round(x / s) * s, y, Math.round(z / s) * s);
+  m.position.set(ix * s, y, iz * s);
   m.updateMatrixWorld();
   arPatches.add(m);
   patchIndex.set(key, m);
 }
 
 function updateHitTest(frame) {
-  if (!hitSource) return;
-  const ref = renderer.xr.getReferenceSpace();
-  const hits = frame.getHitTestResults(hitSource);
-  const pose = hits[0]?.getPose(ref);
   arHitValid = false;
+  if (!hitSource) return;
+  const hits = frame.getHitTestResults(hitSource);
+  const pose = hits.length ? hits[0].getPose(renderer.xr.getReferenceSpace()) : null;
   if (pose) {
     const m = pose.transform.matrix;
-    const horizontal = m[5] > 0.85;             // surface normal (local Y) points up
-    arHitValid = horizontal;
-    reticle.visible = !st.placed && horizontal;
+    arHitValid = m[5] > 0.85;                    // surface normal (local Y) points up
     reticle.matrix.fromArray(m);
-    if (horizontal) {
+    if (arHitValid) {
       const p = pose.transform.position;
       addPatch(p.x, p.y, p.z);
     }
-  } else {
-    reticle.visible = false;
   }
+  reticle.visible = phase === 'setup' && arHitValid;
 }
 
-// Raw camera access: copy the XR camera texture into a 640px buffer for MediaPipe
-const grab = { prog: null, buf: null, fbo: null, tex: null, loc: 0, uTex: null, w: 0, h: 0, pixels: null, binding: null };
+// Raw camera access: copy the XR camera texture into a small buffer for MediaPipe
+const grab = { prog: null, buf: null, fbo: null, tex: null, loc: 0, uTex: null, w: 0, h: 0, pixels: null, image: null, binding: null };
 
 function setupGrab(gl, w, h) {
   if (!grab.prog) {
@@ -720,6 +829,7 @@ function setupGrab(gl, w, h) {
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, grab.tex, 0);
   grab.w = w; grab.h = h;
   grab.pixels = new Uint8ClampedArray(w * h * 4);
+  grab.image = new ImageData(grab.pixels, w, h);
 }
 
 function grabXRCamera(frame) {
@@ -731,7 +841,7 @@ function grabXRCamera(frame) {
   const camTex = grab.binding.getCameraImage(view.camera);
   if (!camTex) return null;
 
-  const s = 640 / Math.max(view.camera.width, view.camera.height);
+  const s = CFG.camWidth / Math.max(view.camera.width, view.camera.height);
   const w = Math.round(view.camera.width * s), h = Math.round(view.camera.height * s);
   if (w !== grab.w || h !== grab.h) setupGrab(gl, w, h);
 
@@ -753,7 +863,66 @@ function grabXRCamera(frame) {
   gl.disableVertexAttribArray(grab.loc);
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   renderer.resetState();
-  return new ImageData(grab.pixels, w, h);
+  return grab.image;
+}
+
+function inferXRFrame(frame) {
+  if (phase !== 'play' || !landmarker || xrHandsOk === false) return;
+  if ((xrFrameCount++ & 1) !== 0) return;   // every other XR frame (~30 Hz)
+  const img = grabXRCamera(frame);
+  const now = performance.now();
+  if (img) {
+    xrHandsOk = true;
+    setMap(img.width, img.height, false);
+    const res = landmarker.detectForVideo(img, now);
+    handleLandmarks(res.landmarks?.[0] ?? null, now);
+  } else if (xrHandsOk === null && xrFrameCount > 30) {
+    xrHandsOk = false;
+    setHint('This browser does not share the AR camera image, so hand tracking is off in AR.<br>Use camera mode for gestures.');
+  }
+}
+
+// =====================================================================
+// Phases: setup (size + position) -> play (anchored, gestures on)
+// =====================================================================
+function setPhase(p) {
+  phase = p;
+  document.body.dataset.phase = p;
+}
+
+function enterSetup() {
+  setPhase('setup');
+  resetHand();
+  $('gesture').textContent = 'Set up';
+  $('status').classList.remove('active');
+  setHint(mode === 'ar'
+    ? 'Point at a table or floor, set the size, then tap Start.'
+    : 'Point at your table, set the size, then tap Start.');
+}
+
+function startPlay() {
+  if (mode === 'ar') {
+    if (!arHitValid) { setHint('Point at a table or floor until the ring appears, then tap Start.'); return; }
+    placeOnReticle();
+    reticle.visible = false;
+  } else {
+    updateGyroCamera();
+    anchorVirtual();            // lock the world anchor once, here
+  }
+  setPhase('play');
+  resetHand();
+  shownGesture = '';
+  if (landmarker) {
+    setHint(gyroHint());
+  } else {
+    setHint('Loading hand tracking…');
+    loadHandTracker().then(() => { if (phase === 'play') setHint(landmarker ? gyroHint() : $('hint').innerHTML); });
+  }
+}
+
+function gyroHint() {
+  if (mode !== 'camera' || !isTouch || orientation) return '';
+  return 'No motion-sensor data: the truck can’t stay locked in place when you turn the phone.';
 }
 
 // =====================================================================
@@ -761,12 +930,13 @@ function grabXRCamera(frame) {
 // =====================================================================
 const LABELS = {
   none: 'Show your hand',
+  idle: '☝️ Ready',
   drive: '✋ Driving',
-  brake: '✊ Braking',
+  brake: '✊ Stop',
   pinch: '🤏 Dragging',
   flip: '🔄 Flip!',
 };
-let shownGesture = '';
+let shownGesture = '', cursorClass = '';
 
 function updateHUD(now) {
   const g = !hand.present ? 'none' : now < hand.flipUntil ? 'flip' : hand.gesture;
@@ -775,52 +945,46 @@ function updateHUD(now) {
     $('gesture').textContent = LABELS[g];
     $('status').classList.toggle('active', g !== 'none');
   }
-  if (hand.present && hand.tip) {
-    cursorEl.style.transform = `translate3d(${hand.tip.x}px, ${hand.tip.y}px, 0)`;
-    cursorEl.className = `on ${hand.gesture}`;
-  } else {
-    cursorEl.className = '';
-  }
+  const cls = hand.present && hand.tip.valid ? `on ${hand.gesture}` : '';
+  if (cls !== cursorClass) { cursorClass = cls; cursorEl.className = cls; }
+  if (cls) cursorEl.style.transform = `translate3d(${hand.tip.x.toFixed(1)}px,${hand.tip.y.toFixed(1)}px,0)`;
 }
 
 function setHint(html) { $('hint').innerHTML = html; }
 
 // =====================================================================
-// Main loop
+// Main 60 FPS render loop (inference runs separately)
 // =====================================================================
 const clock = new THREE.Clock();
 let fpsFrames = 0, fpsTime = 0;
 
-renderer.setAnimationLoop((_, frame) => {
-  const dt = Math.min(clock.getDelta(), 0.05);
+renderer.setAnimationLoop((_, frame) => frameStep(Math.min(clock.getDelta(), 0.05), frame));
+
+function frameStep(dt, frame) {
   const now = performance.now();
 
   if (mode === 'camera') {
-    updateGyroCamera();
-    if (landmarker && video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    updateGyroCamera();                       // rotation only; camera position is fixed
+    if (phase === 'setup') anchorVirtual();   // preview follows the view until Start
+    if (!hasRVFC && video.currentTime !== lastVideoTime) {   // fallback when rVFC is unavailable
       lastVideoTime = video.currentTime;
-      const map = makeMapper(video.videoWidth, video.videoHeight, true);
-      handleResult(landmarker.detectForVideo(video, now), map, now);
+      inferVideoFrame();
     }
   } else if (mode === 'ar' && frame) {
     updateHitTest(frame);
-    // Track hands on every other XR frame (~30 Hz) to keep rendering at 60
-    if (landmarker && (xrFrameCount++ & 1) === 0 && xrHandsOk !== false) {
-      const img = grabXRCamera(frame);
-      if (img) {
-        xrHandsOk = true;
-        handleResult(landmarker.detectForVideo(img, now), makeMapper(img.width, img.height, false), now);
-      } else if (xrHandsOk === null && xrFrameCount > 30) {
-        xrHandsOk = false;
-        setHint('This browser does not share the AR camera image, so hand tracking is off in AR.<br>Use camera mode for gestures.');
-      }
+    if (phase === 'setup') {
+      if (arHitValid) placeOnReticle();
+      else car.visible = shadow.visible = false;
     }
+    inferXRFrame(frame);
   }
 
-  if (mode !== 'idle') {
-    if (!hand.present || now - hand.lastSeen > 200) handleResult(null, null, now);
-    updateCar(dt);
+  if (phase === 'play') {
+    if (hand.present && now - hand.lastSeen > 250) resetHand();
+    updateCar(dt, true);
     updateHUD(now);
+  } else if (phase === 'setup') {
+    updateCar(dt, false);
   }
   renderer.render(scene, camera);
 
@@ -831,7 +995,7 @@ renderer.setAnimationLoop((_, frame) => {
     fpsFrames = 0;
     fpsTime = 0;
   }
-});
+}
 
 // =====================================================================
 // UI wiring
@@ -840,7 +1004,7 @@ function onResize() {
   W = innerWidth;
   H = innerHeight;
   if (renderer.xr.isPresenting) return;
-  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.setPixelRatio(pixelRatio());
   renderer.setSize(W, H, false);
   fitCamera();
 }
@@ -864,8 +1028,8 @@ $('startBtn').addEventListener('click', async () => {
   }
   mode = 'camera';
   $('start').classList.add('hidden');
-  setTimeout(placeVirtual, 350);   // give the gyroscope a moment to report
-  loadHandTracker();
+  loadHandTracker();            // preload while you pick a size
+  enterSetup();
 });
 
 $('startArBtn').addEventListener('click', async () => {
@@ -880,15 +1044,23 @@ $('startArBtn').addEventListener('click', async () => {
   loadHandTracker();
 });
 
+$('goBtn').addEventListener('click', startPlay);
+$('sizeBtn').addEventListener('click', enterSetup);
+
+$('sizeSlider').addEventListener('input', e => applySize(parseFloat(e.target.value)));
+for (const b of document.querySelectorAll('[data-size]')) {
+  b.addEventListener('click', () => applySize(parseFloat(b.dataset.size)));
+}
+
 $('arBtn').addEventListener('click', async () => {
   if (xrSession) { xrSession.end(); return; }
   try { await startAR(); } catch (err) { setHint(`AR could not start: ${err.message}`); }
 });
 
-$('switchBtn').addEventListener('click', async () => {
+async function switchCamera() {
   if (mode !== 'camera') return;
-  const btn = $('switchBtn');
-  btn.disabled = true;
+  const btns = document.querySelectorAll('.switch-cam');
+  btns.forEach(b => (b.disabled = true));
   facing = facing === 'user' ? 'environment' : 'user';
   try {
     await startCamera();
@@ -897,25 +1069,30 @@ $('switchBtn').addEventListener('click', async () => {
     setHint(cameraError(err));
     await startCamera().catch(() => {});
   }
-  hand.tip = hand.pinchPt = null;
-  hand.trail.length = 0;
-  placeVirtual();
-  btn.disabled = false;
-});
+  resetHand();
+  // The view now faces the other way: re-anchor the table in front of the new camera
+  updateGyroCamera();
+  anchorVirtual();
+  btns.forEach(b => (b.disabled = false));
+}
+for (const b of document.querySelectorAll('.switch-cam')) b.addEventListener('click', switchCamera);
 
 $('resetBtn').addEventListener('click', () => {
-  if (mode === 'camera') placeVirtual();
-  else if (mode === 'ar') {
-    if (arHitValid) placeOnReticle();                     // land where the phone is pointing
-    else if (st.home) placeCar(st.home.pos, st.home.yaw); // otherwise back to the last spot
+  if (mode === 'camera') {
+    updateGyroCamera();
+    anchorVirtual();                                        // re-anchor in front of the current view
+  } else if (mode === 'ar') {
+    if (arHitValid) placeOnReticle();                       // land where the phone is pointing
+    else if (st.hasHome) placeCar(st.homePos, st.homeYaw);  // otherwise back to the last spot
   }
 });
 
-// Taps on HUD buttons shouldn't also count as an AR "select"
-for (const b of document.querySelectorAll('#overlay button')) {
-  b.addEventListener('beforexrselect', e => e.preventDefault());
+// Taps on the HUD shouldn't also count as an AR "select"
+for (const el of document.querySelectorAll('#controls, #setup')) {
+  el.addEventListener('beforexrselect', e => e.preventDefault());
 }
 
+setPhase('intro');
 arSupported().then(ok => {
   $('startArBtn').hidden = !ok;
   $('arBtn').hidden = !ok;

@@ -19,7 +19,7 @@ html, body {
 .mirror { transform: scaleX(-1); }
 
 #overlay { position: fixed; inset: 0; pointer-events: none; }
-#overlay button { pointer-events: auto; }
+#overlay button, #overlay input { pointer-events: auto; }
 
 /* Brand logo */
 #logo {
@@ -77,6 +77,24 @@ button.primary { background: rgba(255, 210, 26, .9); color: #111; border-color: 
 button:disabled { opacity: .35; }
 button:active:not(:disabled) { transform: scale(.96); }
 
+/* Size setup sheet */
+#setup {
+  position: fixed; left: 50%; transform: translateX(-50%); z-index: 20;
+  bottom: calc(env(safe-area-inset-bottom) + 16px);
+  width: min(380px, calc(100% - 24px)); padding: 16px; border-radius: 22px;
+  flex-direction: column; gap: 14px;
+}
+.setup-head { display: flex; justify-content: space-between; font-size: 15px; font-weight: 600; }
+#sizeVal { color: var(--accent); font-variant-numeric: tabular-nums; }
+.presets { display: flex; gap: 8px; }
+.preset {
+  flex: 1; padding: 10px 0; background: rgba(255, 255, 255, .08); border: 1px solid var(--glass-border);
+}
+.preset.active { background: rgba(255, 210, 26, .22); border-color: var(--accent); color: var(--accent); }
+#sizeSlider { width: 100%; accent-color: var(--accent); height: 28px; margin: 0; }
+.setup-actions { display: flex; gap: 10px; }
+.setup-actions button { flex: 1; }
+
 #start {
   position: fixed; inset: 0; z-index: 50; pointer-events: auto;
   display: flex; align-items: center; justify-content: center; padding: 24px;
@@ -91,3 +109,14 @@ button:active:not(:disabled) { transform: scale(.96); }
 .legend { list-style: none; margin: 0 0 6px; padding: 0; text-align: left; font-size: 14px; line-height: 1.9; opacity: .9; }
 .legend b { display: inline-block; min-width: 132px; }
 #startMsg { margin: 0; min-height: 1.2em; font-size: 13px; color: #ffb4a8; }
+
+/* Phase visibility: intro -> setup (size + position) -> play */
+#setup, #controls, #status, #hint, #cursor { display: none; }
+body[data-phase="setup"] #setup,
+body[data-phase="setup"] #hint,
+body[data-phase="setup"] #status { display: flex; }
+body[data-phase="play"] #controls,
+body[data-phase="play"] #status { display: flex; }
+body[data-phase="play"] #hint,
+body[data-phase="play"] #cursor { display: block; }
+body[data-phase="setup"] #hint { display: block; bottom: calc(env(safe-area-inset-bottom) + 232px); }

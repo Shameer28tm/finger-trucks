@@ -28,8 +28,28 @@
     <div id="hint"></div>
     <div id="cursor"></div>
 
+    <!-- Step 1: size + position (shown before tracking starts) -->
+    <div id="setup" class="glass">
+      <div class="setup-head">
+        <span>Truck size</span>
+        <span id="sizeVal">1.00×</span>
+      </div>
+      <div class="presets">
+        <button class="preset" data-size="0.6">Small</button>
+        <button class="preset" data-size="1">Medium</button>
+        <button class="preset" data-size="1.6">Large</button>
+      </div>
+      <input id="sizeSlider" type="range" min="0.5" max="2" step="0.05" value="1" aria-label="Truck size">
+      <div class="setup-actions">
+        <button class="glass switch-cam">Switch Camera</button>
+        <button id="goBtn" class="primary">Start</button>
+      </div>
+    </div>
+
+    <!-- Step 2: playing -->
     <div id="controls">
-      <button id="switchBtn" class="glass">Switch Camera</button>
+      <button class="glass switch-cam">Switch Camera</button>
+      <button id="sizeBtn" class="glass">Size</button>
       <button id="arBtn" class="glass" hidden>Enter AR</button>
       <button id="resetBtn" class="glass primary">Land / Reset Car</button>
     </div>
@@ -44,7 +64,7 @@
           <li><b>✊ Fist</b> brake</li>
           <li><b>🔄 Draw a circle</b> 360° flip</li>
         </ul>
-        <button id="startBtn" class="glass primary">Start camera</button>
+        <button id="startBtn" class="glass primary">Open camera</button>
         <button id="startArBtn" class="glass" hidden>Start AR (surface lock)</button>
         <p id="startMsg"></p>
       </div>

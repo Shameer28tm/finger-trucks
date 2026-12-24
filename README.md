@@ -4,23 +4,36 @@ A client-side web app that puts a yellow 3D monster truck into your camera view 
 
 **Live:** https://shameer28tm.github.io/finger-trucks/
 
+## How to use it
+
+1. Tap **Open camera** (or **Start AR** on supported Android phones).
+2. Point at your table and choose a size: **Small / Medium / Large**, or any value from 0.5× to 2.0× on the slider. The truck resizes as you change it.
+3. Tap **Start**. The truck's position is fixed at that moment and hand tracking turns on. After that, turning the phone moves only your view, never the truck. Tap **Size** to go back and change it.
+
 ## Gestures
 
 | Gesture | Action |
 | --- | --- |
+| ✋ Open palm (all five fingers out) | Drive forward at a steady speed |
+| ↔ Hand outside the middle 30% of the screen | Steer left (x < 0.35) or right (x > 0.65). Inside that band the truck drives dead straight. |
+| ✊ Closed fist | Stop immediately |
 | 🤏 Pinch (thumb tip + index tip closer than 0.045) | Pick up and drag the truck along the surface. Let go past an edge and it falls. |
-| ✋ Open palm (all five fingers out) | Accelerate forward |
-| ↔ Move your hand left or right | Steer |
-| ✊ Fist or any other pose | Brake |
 | 🔄 Draw a circle with your index finger | Jump and do a 360° flip |
 
-Driving off the edge of a table drops the truck under gravity onto the floor below. A downward `THREE.Raycaster` finds the surface under the truck.
+Like a real car, the truck only turns while it is moving. Driving off the edge of a table drops it under gravity onto the floor below. A downward `THREE.Raycaster` finds the surface under the truck.
+
+## Performance
+
+- Hand detection runs at no more than 30 Hz on new camera frames (`requestVideoFrameCallback`, 480×360 input, GPU delegate), separately from the 60 FPS render loop.
+- The render loop reuses its vectors and buffers, so there is no per-frame garbage collection.
+- Rendering is capped at 2× pixel density. 3× screens cost far more GPU time for no visible difference.
 
 ## Two modes
 
 **Camera mode** (every phone and desktop browser)
-- Uses `getUserMedia` at 640×480. **Switch Camera** toggles between the front and back cameras, and the image is mirrored only for the front camera.
-- The truck sits on a virtual table, with a floor 72 cm below it. The gyroscope (`DeviceOrientation`) keeps it fixed in place as you turn the phone.
+- Uses `getUserMedia` at 480×360. **Switch Camera** toggles between the front and back cameras, and the image is mirrored only for the front camera.
+- The truck sits on a virtual table, with a floor 72 cm below it. The table, floor and truck have fixed world coordinates. The phone's orientation (`deviceorientation` alpha, beta and gamma) only rotates the Three.js camera around its fixed position.
+- This tracks rotation only. Turning the phone keeps the truck in place, but walking around doesn't. Use AR mode for full position tracking.
 - **Land / Reset Car** puts the table and truck back in front of wherever the phone is pointing.
 
 **AR mode** (Android Chrome with ARCore)
