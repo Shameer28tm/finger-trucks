@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Monster Truck</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0d12; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+// ---------- Scene setup ----------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b0d12);
+scene.fog = new THREE.Fog(0x0b0d12, 30, 90);
+
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 500);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+
+scene.add(new THREE.HemisphereLight(0xbfd4ff, 0x202020, 0.6));
+const sun = new THREE.DirectionalLight(0xffffff, 0.9);
+sun.position.set(10, 20, 12);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -15, right: 15, top: 15, bottom: -15 });
+scene.add(sun, sun.target);
+
+// ---------- Ground + grid (follow the truck so it never ends) ----------
+const CELL = 2;
+const ground = new THREE.Mesh(
+  new THREE.PlaneGeometry(400, 400),
+  new THREE.MeshStandardMaterial({ color: 0x15171c, roughness: 1 })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+const grid = new THREE.GridHelper(400, 400 / CELL, 0x3a4150, 0x23272f);
+grid.position.y = 0.01;
+scene.add(grid);
+
+// ---------- Monster truck ----------
+const yellow = new THREE.MeshStandardMaterial({ color: 0xffc914, metalness: 0.3, roughness: 0.4 });
+const dark   = new THREE.MeshStandardMaterial({ color: 0x222222, roughness: 0.6 });
+const rubber = new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.9 });
+const chrome = new THREE.MeshStandardMaterial({ color: 0xdddddd, metalness: 0.9, roughness: 0.2 });
+const glass  = new THREE.MeshStandardMaterial({ color: 0x6fa8dc, metalness: 0.2, roughness: 0.1, transparent: true, opacity: 0.7 });
+const lightM = new THREE.MeshStandardMaterial({ color: 0xffffee, emissive: 0xffffaa, emissiveIntensity: 1 });
+
+function box(w, h, d, mat, x, y, z) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  m.position.set(x, y, z);
+  m.castShadow = m.receiveShadow = true;
+  return m;
+}
+
+const truck = new THREE.Group();   // moves along the ground
+const body  = new THREE.Group();   // bounces on the suspension
+truck.add(body);
+scene.add(truck);
+
+const WHEEL_R = 1.1, WHEEL_W = 0.9;
+const AXLE_X = 1.9, TRACK_Z = 1.55, AXLE_Y = WHEEL_R;
+
+// Chassis + axles (stay with wheels, not the body)
+truck.add(box(5.2, 0.3, 1.2, dark, 0, AXLE_Y + 0.2, 0));
+[-AXLE_X, AXLE_X].forEach(x => {
+  const axle = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, TRACK_Z * 2, 12), dark);
+  axle.rotation.x = Math.PI / 2;
+  axle.position.set(x, AXLE_Y, 0);
+  truck.add(axle);
+});
+
+// Body: lower bed, hood, cabin, windows, bumpers, lights
+const BASE = AXLE_Y + 0.9;
+body.add(box(5.0, 0.9, 2.4, yellow, 0, BASE, 0));                   // main body
+body.add(box(1.6, 0.35, 2.3, yellow, 1.6, BASE + 0.6, 0));           // hood bulge
+body.add(box(1.9, 1.2, 2.2, yellow, -0.3, BASE + 1.05, 0));          // cabin
+body.add(box(0.05, 0.8, 1.9, glass, 0.66, BASE + 1.15, 0));          // windshield
+body.add(box(1.4, 0.7, 0.05, glass, -0.3, BASE + 1.15, 1.11));       // side windows
+body.add(box(1.4, 0.7, 0.05, glass, -0.3, BASE + 1.15, -1.11));
+body.add(box(0.3, 0.35, 2.6, chrome, 2.6, BASE - 0.25, 0));          // front bumper
+body.add(box(0.3, 0.35, 2.6, chrome, -2.6, BASE - 0.25, 0));         // rear bumper
+body.add(box(1.7, 0.15, 0.35, dark, -0.3, BASE + 1.72, 0));          // roof light bar
+[-0.6, -0.3, 0, 0.3].forEach(z => body.add(box(0.1, 0.15, 0.2, lightM, 0.6, BASE + 1.72, z + 0.15)));
+[0.8, -0.8].forEach(z => body.add(box(0.08, 0.25, 0.45, lightM, 2.51, BASE + 0.1, z))); // headlights
+// Exhaust stacks
+[0.75, -0.75].forEach(z => {
+  const pipe = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 1.1, 12), chrome);
+  pipe.position.set(-1.35, BASE + 1.1, z);
+  pipe.castShadow = true;
+  body.add(pipe);
+});
+
+// Wheels with tread blocks and hubcaps
+const wheels = [];
+function makeWheel() {
+  const wheel = new THREE.Group();
+  const tire = new THREE.Mesh(new THREE.CylinderGeometry(WHEEL_R, WHEEL_R, WHEEL_W, 32), rubber);
+  tire.rotation.x = Math.PI / 2;
+  tire.castShadow = true;
+  wheel.add(tire);
+  // Tread lugs make the spin visible
+  for (let i = 0; i < 16; i++) {
+    const a = (i / 16) * Math.PI * 2;
+    const lug = box(0.22, 0.12, WHEEL_W + 0.02, rubber, Math.cos(a) * WHEEL_R, Math.sin(a) * WHEEL_R, 0);
+    lug.rotation.z = a + Math.PI / 2;
+    wheel.add(lug);
+  }
+  // Hubcaps on both faces, with spokes
+  [1, -1].forEach(side => {
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.5, 0.08, 24), chrome);
+    hub.rotation.x = Math.PI / 2;
+    hub.position.z = side * (WHEEL_W / 2 + 0.03);
+    wheel.add(hub);
+    const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.22, 0.12, 16), chrome);
+    cap.rotation.x = Math.PI / 2;
+    cap.position.z = side * (WHEEL_W / 2 + 0.1);
+    wheel.add(cap);
+    for (let i = 0; i < 5; i++) {
+      const spoke = box(0.7, 0.1, 0.06, dark, 0, 0, side * (WHEEL_W / 2 + 0.08));
+      spoke.rotation.z = (i / 5) * Math.PI * 2;
+      spoke.geometry.translate(0.2, 0, 0);
+      wheel.add(spoke);
+    }
+  });
+  return wheel;
+}
+[[AXLE_X, TRACK_Z], [AXLE_X, -TRACK_Z], [-AXLE_X, TRACK_Z], [-AXLE_X, -TRACK_Z]].forEach(([x, z]) => {
+  const w = makeWheel();
+  w.position.set(x, AXLE_Y, z);
+  truck.add(w);
+  wheels.push(w);
+});
+
+// ---------- Animation ----------
+let driving = false;
+let speed = 0;
+const MAX_SPEED = 8;            // units per second
+const clock = new THREE.Clock();
+const camOffset = new THREE.Vector3(-4, 4.5, 14);   // side angle, slightly behind
+const lookAt = new THREE.Vector3();
+
+function startTruck() {
+  driving = true;
+  clock.start();
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+
+  // Ease up to cruising speed
+  const target = driving ? MAX_SPEED : 0;
+  speed += (target - speed) * Math.min(1, dt * 1.5);
+  const dx = speed * dt;
+  truck.position.x += dx;
+
+  // Wheels roll: angle = distance / radius (negative z-rotation rolls toward +x)
+  wheels.forEach(w => (w.rotation.z -= dx / WHEEL_R));
+
+  // Suspension bounce + slight pitch/roll, scaled by speed
+  const k = speed / MAX_SPEED;
+  body.position.y = (Math.sin(t * 9) * 0.06 + Math.sin(t * 3.7) * 0.04) * k;
+  body.rotation.z = Math.sin(t * 4.3) * 0.02 * k;
+  body.rotation.x = Math.sin(t * 5.1) * 0.015 * k;
+
+  // Keep ground and grid under the truck (snap grid to cell size so lines don't slide)
+  const snap = Math.floor(truck.position.x / CELL) * CELL;
+  grid.position.x = ground.position.x = snap;
+
+  // Shadow light follows
+  sun.position.set(truck.position.x + 10, 20, 12);
+  sun.target.position.copy(truck.position);
+
+  // Smooth side-angle follow camera
+  const desired = truck.position.clone().add(camOffset);
+  camera.position.lerp(desired, Math.min(1, dt * 3));
+  lookAt.set(truck.position.x + 1.5, 1.6, 0);
+  camera.lookAt(lookAt);
+
+  renderer.render(scene, camera);
+}
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+camera.position.copy(truck.position).add(camOffset);
+animate();
+window.addEventListener('load', startTruck);
+</script>
+</body>
+</html>
