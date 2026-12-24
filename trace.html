@@ -1,0 +1,602 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Trace the Truck</title>
+<style>
+  :root { --neon: #ffe600; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden; background: #000; color: #fff;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  #stage { position: fixed; inset: 0; }
+  #stage video, #stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  video { object-fit: cover; transform: scaleX(-1); }            /* mirrored selfie view */
+  #trace { transition: opacity .45s ease; }
+  #trace.hidden { opacity: 0; pointer-events: none; }
+  #three { pointer-events: none; }
+
+  #flash {
+    position: absolute; inset: 0; pointer-events: none; opacity: 0;
+    background: radial-gradient(circle at var(--fx, 50%) var(--fy, 50%),
+      rgba(255, 245, 170, .95), rgba(255, 220, 0, .3) 30%, transparent 65%);
+  }
+  #flash.go { animation: flash .8s ease-out; }
+  @keyframes flash { from { opacity: 1; } to { opacity: 0; } }
+
+  #hud {
+    position: absolute; left: 50%; transform: translateX(-50%);
+    top: calc(env(safe-area-inset-top) + 14px);
+    width: min(240px, 66vw); text-align: center; transition: opacity .4s;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, .7);
+  }
+  #hud.hidden { opacity: 0; }
+  #label { font-size: 13px; font-weight: 600; letter-spacing: .05em; margin-bottom: 6px; font-variant-numeric: tabular-nums; }
+  #bar { height: 4px; border-radius: 2px; background: rgba(255, 255, 255, .22); overflow: hidden; }
+  #fill { height: 100%; width: 0; background: var(--neon); box-shadow: 0 0 8px var(--neon); transition: width .15s linear; }
+  #hint { margin-top: 8px; font-size: 12px; opacity: .8; min-height: 1em; }
+
+  #controls {
+    position: absolute; left: 0; right: 0; display: flex; justify-content: center; gap: 12px;
+    bottom: calc(env(safe-area-inset-bottom) + 20px); padding: 0 16px;
+  }
+  button {
+    font: inherit; font-size: 15px; font-weight: 600; color: #fff; cursor: pointer;
+    padding: 13px 22px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, .28);
+    background: rgba(20, 20, 20, .5); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  }
+  button.primary { background: var(--neon); color: #111; border-color: transparent; box-shadow: 0 0 18px rgba(255, 230, 0, .45); }
+  button:disabled { opacity: .35; box-shadow: none; }
+  button:active:not(:disabled) { transform: scale(.96); }
+
+  #start {
+    position: absolute; inset: 0; z-index: 10; background: #000; padding: 24px; text-align: center;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+  }
+  #start h1 { margin: 0; font-size: 24px; }
+  #start p { margin: 0; max-width: 300px; font-size: 15px; line-height: 1.45; opacity: .75; }
+  #startMsg { color: #ffb4a8; min-height: 1.4em; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="trace"></canvas>
+  <canvas id="three"></canvas>
+  <div id="flash"></div>
+
+  <div id="hud">
+    <div id="label">Traced: 0%</div>
+    <div id="bar"><div id="fill"></div></div>
+    <div id="hint"></div>
+  </div>
+
+  <div id="controls">
+    <button id="resetBtn">Reset</button>
+    <button id="launchBtn" class="primary">Launch 3D Truck</button>
+  </div>
+
+  <div id="start">
+    <h1>Trace the Monster Truck</h1>
+    <p>Hold up your index finger and trace the dotted outline. At 75%, the truck comes to life.</p>
+    <button id="startBtn" class="primary">Start camera</button>
+    <p id="startMsg"></p>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+
+const MP_VERSION = '0.10.14';
+const MP_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VERSION}`;
+const HAND_MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+
+const LAUNCH_AT = 0.75;   // auto-launch threshold
+const SPACING = 1.5;      // stencil sample spacing (stencil units)
+const HIT_RADIUS = 5;     // how close the finger must be (stencil units, ~7% of truck width)
+
+const $ = id => document.getElementById(id);
+const video = $('video'), traceCanvas = $('trace'), threeCanvas = $('three');
+const ctx = traceCanvas.getContext('2d');
+
+// =====================================================================
+// Stencil: side profile of a monster truck facing right, in a 100-wide
+// unit space with y pointing down and the ground at y = 58.
+// =====================================================================
+const arc = (cx, cy, r, a0, a1, n = 40) =>
+  Array.from({ length: n + 1 }, (_, i) => {
+    const a = a0 + (a1 - a0) * i / n;
+    return { x: cx + r * Math.cos(a), y: cy + r * Math.sin(a) };
+  });
+
+const WHEEL_Y = 43, WHEEL_RS = 15, ARCH_R = 17, BODY_BOTTOM = 34;
+const archA = -Math.asin((WHEEL_Y - BODY_BOTTOM) / ARCH_R);
+const wheelArch = cx => arc(cx, WHEEL_Y, ARCH_R, archA, -Math.PI - archA, 24);
+
+const STENCIL = [
+  // body (with hood step and wheel arches)
+  [{ x: 8, y: 34 }, { x: 8, y: 24 }, { x: 60, y: 24 }, { x: 60, y: 20 }, { x: 86, y: 20 },
+   { x: 92, y: 25 }, { x: 92, y: 34 }, ...wheelArch(75), ...wheelArch(25), { x: 8, y: 34 }],
+  // cabin
+  [{ x: 32, y: 24 }, { x: 36, y: 7 }, { x: 56, y: 7 }, { x: 61, y: 20 }],
+  // wheels
+  arc(25, WHEEL_Y, WHEEL_RS, 0, Math.PI * 2, 48),
+  arc(75, WHEEL_Y, WHEEL_RS, 0, Math.PI * 2, 48),
+];
+const BOUNDS = { x0: 8, x1: 92, y0: 7, y1: 58 };
+
+function resample(pts, sp) {
+  const out = [{ ...pts[0] }];
+  let carry = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i];
+    const dx = b.x - a.x, dy = b.y - a.y, L = Math.hypot(dx, dy);
+    if (!L) continue;
+    let d = sp - carry;
+    while (d <= L) { out.push({ x: a.x + dx * d / L, y: a.y + dy * d / L }); d += sp; }
+    carry = L - (d - sp);
+  }
+  const end = pts[pts.length - 1], last = out[out.length - 1];
+  if (Math.hypot(end.x - last.x, end.y - last.y) > sp * 0.4) out.push({ ...end });
+  return out;
+}
+
+const paths = STENCIL.map(p => {
+  const pts = resample(p, SPACING);
+  return { pts, lit: new Uint8Array(pts.length), screen: [] };
+});
+const TOTAL = paths.reduce((n, p) => n + p.pts.length, 0);
+let litCount = 0;
+
+// =====================================================================
+// Layout
+// =====================================================================
+let W = 0, H = 0, DPR = 1;
+const L = { k: 1, ox: 0, oy: 0, lw: 1 };   // stencil -> screen transform
+
+function layout() {
+  W = innerWidth; H = innerHeight; DPR = Math.min(devicePixelRatio || 1, 2);
+  traceCanvas.width = W * DPR; traceCanvas.height = H * DPR;
+
+  const bw = BOUNDS.x1 - BOUNDS.x0, bh = BOUNDS.y1 - BOUNDS.y0;
+  const S = Math.min(W * 0.86, H * 0.48 * bw / bh);
+  L.k = S / bw;
+  L.ox = W / 2 - (BOUNDS.x0 + bw / 2) * L.k;
+  L.oy = H * 0.46 - (BOUNDS.y0 + bh / 2) * L.k;
+  L.lw = Math.min(1.6, Math.max(0.8, S / 340));
+  for (const p of paths) p.screen = p.pts.map(toScreen);
+
+  renderer.setSize(W, H, false);
+  renderer.setPixelRatio(DPR);
+  cam.aspect = W / H;
+  cam.updateProjectionMatrix();
+  if (launched) computeEdges();
+}
+const toScreen = p => ({ x: L.ox + p.x * L.k, y: L.oy + p.y * L.k });
+const toUnits = p => ({ x: (p.x - L.ox) / L.k, y: (p.y - L.oy) / L.k });
+
+// =====================================================================
+// Tracing
+// =====================================================================
+let launched = false;
+let prevU = null;        // previous finger position (stencil units)
+let cursor = null;       // smoothed finger position (screen px)
+let launchTimer = 0;
+const sparks = [];
+
+function distToSeg(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+  const t = l2 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2)) : 0;
+  return Math.hypot(px - ax - t * dx, py - ay - t * dy);
+}
+
+function traceTo(screenPt) {
+  if (launched) return;
+  const u = toUnits(screenPt);
+  const a = prevU || u;
+  // Light every stencil point within reach of the finger's swept segment,
+  // so fast movements don't leave gaps.
+  for (const p of paths) {
+    for (let i = 0; i < p.pts.length; i++) {
+      if (p.lit[i]) continue;
+      const q = p.pts[i];
+      if (distToSeg(q.x, q.y, a.x, a.y, u.x, u.y) < HIT_RADIUS) {
+        p.lit[i] = 1; litCount++;
+        if (sparks.length < 120) {
+          const s = p.screen[i], ang = Math.random() * Math.PI * 2, v = 30 + Math.random() * 60;
+          sparks.push({ x: s.x, y: s.y, vx: Math.cos(ang) * v, vy: Math.sin(ang) * v, life: 1 });
+        }
+      }
+    }
+  }
+  prevU = u;
+  updateProgress();
+}
+
+function updateProgress() {
+  const pct = Math.round(litCount / TOTAL * 100);
+  $('label').textContent = `Traced: ${pct}%`;
+  $('fill').style.width = `${pct}%`;
+  if (!launched && !launchTimer && litCount / TOTAL >= LAUNCH_AT) {
+    launchTimer = setTimeout(launch, 250);   // brief beat so the last glow registers
+  }
+}
+
+const NEON = [[22, 'rgba(255,200,0,0.10)'], [13, 'rgba(255,215,0,0.28)'],
+              [7, 'rgba(255,232,40,0.9)'], [2.5, '#fffbe6']];
+
+function drawTrace(dt) {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  ctx.lineCap = ctx.lineJoin = 'round';
+
+  // Faint guide: hairline + dots
+  for (const p of paths) {
+    const line = new Path2D();
+    p.screen.forEach((s, i) => (i ? line.lineTo(s.x, s.y) : line.moveTo(s.x, s.y)));
+    ctx.setLineDash([]);
+    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = 'rgba(170,240,255,0.14)';
+    ctx.stroke(line);
+    ctx.setLineDash([0.1, 9 * L.lw]);
+    ctx.lineWidth = 3 * L.lw;
+    ctx.strokeStyle = 'rgba(185,245,255,0.8)';
+    ctx.stroke(line);
+  }
+  ctx.setLineDash([]);
+
+  // Neon: runs of consecutive lit points
+  const lit = new Path2D();
+  for (const p of paths) {
+    for (let i = 1; i < p.pts.length; i++) {
+      if (p.lit[i] && p.lit[i - 1]) {
+        lit.moveTo(p.screen[i - 1].x, p.screen[i - 1].y);
+        lit.lineTo(p.screen[i].x, p.screen[i].y);
+      }
+    }
+  }
+  ctx.globalCompositeOperation = 'lighter';
+  for (const [w, c] of NEON) { ctx.lineWidth = w * L.lw; ctx.strokeStyle = c; ctx.stroke(lit); }
+
+  // Sparks
+  for (let i = sparks.length - 1; i >= 0; i--) {
+    const s = sparks[i];
+    s.life -= dt * 2.2; s.x += s.vx * dt; s.y += s.vy * dt;
+    if (s.life <= 0) { sparks.splice(i, 1); continue; }
+    ctx.fillStyle = `rgba(255,235,80,${s.life})`;
+    ctx.beginPath(); ctx.arc(s.x, s.y, 2.2 * L.lw * s.life + 0.5, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+
+  // Fingertip cursor
+  if (cursor) {
+    ctx.beginPath(); ctx.arc(cursor.x, cursor.y, 13 * L.lw, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255,230,0,0.22)'; ctx.fill();
+    ctx.lineWidth = 2.5; ctx.strokeStyle = '#ffe600'; ctx.stroke();
+  }
+}
+
+// =====================================================================
+// Hand tracking (MediaPipe Tasks Vision HandLandmarker, 1 hand, tip = 8)
+// =====================================================================
+let landmarker = null, lastVideoTime = -1, lastHandSeen = 0;
+
+async function loadHands() {
+  setHint('Loading hand tracking…');
+  try {
+    const { FilesetResolver, HandLandmarker } = await import(`${MP_URL}/vision_bundle.mjs`);
+    const fileset = await FilesetResolver.forVisionTasks(`${MP_URL}/wasm`);
+    const make = delegate => HandLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: HAND_MODEL, delegate },
+      runningMode: 'VIDEO', numHands: 1,
+      minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5,
+    });
+    landmarker = await make('GPU').catch(() => make('CPU'));
+    setHint('Point your index finger at the outline');
+  } catch (err) {
+    console.error(err);
+    setHint('Hand tracking unavailable. Trace with your finger on the screen.');
+  }
+}
+
+// Map a normalized landmark from the raw video frame to screen px,
+// accounting for object-fit: cover and the mirrored display.
+function videoToScreen(nx, ny) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const s = Math.max(W / vw, H / vh);
+  const dw = vw * s, dh = vh * s;
+  const x = (W - dw) / 2 + nx * dw;
+  return { x: W - x, y: (H - dh) / 2 + ny * dh };
+}
+
+function detect(now) {
+  if (!landmarker || launched || video.readyState < 2) return;
+  if (video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const res = landmarker.detectForVideo(video, now);
+  if (res.landmarks && res.landmarks.length) {
+    const tip = res.landmarks[0][8];
+    const p = videoToScreen(tip.x, tip.y);
+    cursor = cursor ? { x: cursor.x + (p.x - cursor.x) * 0.6, y: cursor.y + (p.y - cursor.y) * 0.6 } : p;
+    traceTo(cursor);
+    if (!lastHandSeen) setHint('');
+    lastHandSeen = now;
+  } else if (now - lastHandSeen > 250) {
+    cursor = null; prevU = null;
+  }
+}
+
+function setHint(t) { $('hint').textContent = t; }
+
+// Touch / mouse fallback (handy for testing, or if tracking fails)
+let pointerDown = false;
+traceCanvas.addEventListener('pointerdown', e => { pointerDown = true; prevU = null; traceTo({ x: e.clientX, y: e.clientY }); });
+traceCanvas.addEventListener('pointermove', e => { if (pointerDown) traceTo({ x: e.clientX, y: e.clientY }); });
+addEventListener('pointerup', () => { pointerDown = false; prevU = null; });
+addEventListener('pointercancel', () => { pointerDown = false; prevU = null; });
+
+// =====================================================================
+// Three.js monster truck (transparent overlay on the camera feed)
+// =====================================================================
+const renderer = new THREE.WebGLRenderer({ canvas: threeCanvas, antialias: true, alpha: true });
+renderer.setClearColor(0x000000, 0);
+const scene = new THREE.Scene();
+const cam = new THREE.PerspectiveCamera(35, 1, 0.1, 500);
+cam.position.set(0, 3, 30);
+cam.lookAt(0, 0, 0);
+
+scene.add(new THREE.HemisphereLight(0xe8f0ff, 0x404040, 2.2));
+const sun = new THREE.DirectionalLight(0xffffff, 2.4);
+sun.position.set(6, 12, 10);
+scene.add(sun);
+
+const WHEEL_R = 1.1, WHEEL_W = 0.9, AXLE_X = 1.9, TRACK_Z = 1.55, AXLE_Y = WHEEL_R;
+
+function buildTruck() {
+  const yellow = new THREE.MeshStandardMaterial({ color: 0xffc914, metalness: 0.3, roughness: 0.4 });
+  const dark   = new THREE.MeshStandardMaterial({ color: 0x222222, roughness: 0.6 });
+  const rubber = new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.9 });
+  const chrome = new THREE.MeshStandardMaterial({ color: 0xdddddd, metalness: 0.9, roughness: 0.25 });
+  const glass  = new THREE.MeshStandardMaterial({ color: 0x6fa8dc, metalness: 0.2, roughness: 0.1, transparent: true, opacity: 0.75 });
+  const lightM = new THREE.MeshStandardMaterial({ color: 0xffffee, emissive: 0xffffaa, emissiveIntensity: 1.5 });
+
+  const box = (w, h, d, mat, x, y, z) => {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+    m.position.set(x, y, z);
+    return m;
+  };
+  const cyl = (rt, rb, h, seg, mat) => new THREE.Mesh(new THREE.CylinderGeometry(rt, rb, h, seg), mat);
+
+  const truck = new THREE.Group();
+  const body = new THREE.Group();
+  truck.add(body);
+
+  // Soft blob shadow so it sits on the "floor" of the camera feed
+  const sc = document.createElement('canvas');
+  sc.width = sc.height = 128;
+  const g = sc.getContext('2d');
+  const grd = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  grd.addColorStop(0, 'rgba(0,0,0,0.6)'); grd.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = grd; g.fillRect(0, 0, 128, 128);
+  const shadow = new THREE.Mesh(new THREE.PlaneGeometry(8, 4.6),
+    new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(sc), transparent: true, depthWrite: false }));
+  shadow.rotation.x = -Math.PI / 2;
+  shadow.position.y = 0.02;
+  truck.add(shadow);
+
+  // Chassis + axles
+  truck.add(box(5.2, 0.3, 1.2, dark, 0, AXLE_Y + 0.2, 0));
+  for (const x of [-AXLE_X, AXLE_X]) {
+    const axle = cyl(0.12, 0.12, TRACK_Z * 2, 12, dark);
+    axle.rotation.x = Math.PI / 2;
+    axle.position.set(x, AXLE_Y, 0);
+    truck.add(axle);
+  }
+
+  // Body, cabin, glass, bumpers, lights, exhausts
+  const B = AXLE_Y + 0.9;
+  body.add(box(5.0, 0.9, 2.4, yellow, 0, B, 0));
+  body.add(box(1.6, 0.35, 2.3, yellow, 1.6, B + 0.6, 0));
+  body.add(box(1.9, 1.2, 2.2, yellow, -0.3, B + 1.05, 0));
+  body.add(box(0.05, 0.8, 1.9, glass, 0.66, B + 1.15, 0));
+  body.add(box(1.4, 0.7, 0.05, glass, -0.3, B + 1.15, 1.11));
+  body.add(box(1.4, 0.7, 0.05, glass, -0.3, B + 1.15, -1.11));
+  body.add(box(0.3, 0.35, 2.6, chrome, 2.6, B - 0.25, 0));
+  body.add(box(0.3, 0.35, 2.6, chrome, -2.6, B - 0.25, 0));
+  body.add(box(1.7, 0.15, 0.35, dark, -0.3, B + 1.72, 0));
+  for (const z of [-0.45, -0.15, 0.15, 0.45]) body.add(box(0.1, 0.15, 0.2, lightM, 0.6, B + 1.72, z));
+  for (const z of [0.8, -0.8]) body.add(box(0.08, 0.25, 0.45, lightM, 2.51, B + 0.1, z));
+  for (const z of [0.75, -0.75]) {
+    const pipe = cyl(0.09, 0.09, 1.1, 12, chrome);
+    pipe.position.set(-1.35, B + 1.1, z);
+    body.add(pipe);
+  }
+
+  // Wheels: tyre + tread lugs + hubcaps with spokes
+  const wheels = [];
+  for (const [x, z] of [[AXLE_X, TRACK_Z], [AXLE_X, -TRACK_Z], [-AXLE_X, TRACK_Z], [-AXLE_X, -TRACK_Z]]) {
+    const w = new THREE.Group();
+    const tire = cyl(WHEEL_R, WHEEL_R, WHEEL_W, 32, rubber);
+    tire.rotation.x = Math.PI / 2;
+    w.add(tire);
+    for (let i = 0; i < 16; i++) {
+      const a = i / 16 * Math.PI * 2;
+      const lug = box(0.22, 0.12, WHEEL_W + 0.02, rubber, Math.cos(a) * WHEEL_R, Math.sin(a) * WHEEL_R, 0);
+      lug.rotation.z = a + Math.PI / 2;
+      w.add(lug);
+    }
+    for (const side of [1, -1]) {
+      const hub = cyl(0.5, 0.5, 0.08, 24, chrome);
+      hub.rotation.x = Math.PI / 2;
+      hub.position.z = side * (WHEEL_W / 2 + 0.03);
+      w.add(hub);
+      const cap = cyl(0.18, 0.22, 0.12, 16, chrome);
+      cap.rotation.x = Math.PI / 2;
+      cap.position.z = side * (WHEEL_W / 2 + 0.1);
+      w.add(cap);
+      for (let i = 0; i < 5; i++) {
+        const spoke = box(0.7, 0.1, 0.06, dark, 0, 0, side * (WHEEL_W / 2 + 0.08));
+        spoke.geometry.translate(0.2, 0, 0);
+        spoke.rotation.z = i / 5 * Math.PI * 2;
+        w.add(spoke);
+      }
+    }
+    w.position.set(x, AXLE_Y, z);
+    truck.add(w);
+    wheels.push(w);
+  }
+  return { truck, body, wheels };
+}
+
+const { truck, body, wheels } = buildTruck();
+truck.visible = false;
+scene.add(truck);
+
+const raycaster = new THREE.Raycaster();
+const zPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+function screenToWorld(x, y) {
+  cam.updateMatrixWorld();   // not yet updated if nothing has rendered
+  raycaster.setFromCamera(new THREE.Vector2(x / W * 2 - 1, -(y / H) * 2 + 1), cam);
+  const out = new THREE.Vector3();
+  raycaster.ray.intersectPlane(zPlane, out);
+  return out;
+}
+
+const drive = { t: 0, s: 1, speed: 0, cruise: 1, leftX: -10, rightX: 10, groundPxY: 0 };
+
+function computeEdges() {
+  drive.leftX = screenToWorld(0, drive.groundPxY).x;
+  drive.rightX = screenToWorld(W, drive.groundPxY).x;
+  drive.cruise = (drive.rightX - drive.leftX) * 0.3;    // cross the screen in ~3s
+}
+
+function spawnTruck() {
+  // Align the 3D wheels with the traced wheels: map each stencil wheel's
+  // ground contact point onto the z = 0 plane.
+  const rear = toScreen({ x: 25, y: 58 }), front = toScreen({ x: 75, y: 58 });
+  const wr = screenToWorld(rear.x, rear.y), wf = screenToWorld(front.x, front.y);
+  drive.s = wr.distanceTo(wf) / (AXLE_X * 2);
+  drive.groundPxY = rear.y;
+  drive.t = 0;
+  drive.speed = 0;
+  computeEdges();
+  // Near-side wheels sit on the z = 0 plane where the stencil was drawn
+  truck.position.set((wr.x + wf.x) / 2, wr.y, -TRACK_Z * drive.s);
+  truck.scale.setScalar(0.0001);
+  wheels.forEach(w => (w.rotation.z = 0));
+  truck.visible = true;
+}
+
+const easeOutBack = x => { const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * (x - 1) ** 3 + c1 * (x - 1) ** 2; };
+
+function updateTruck(dt) {
+  const d = drive;
+  d.t += dt;
+  const t = d.t;
+
+  // 1) pop in   2) rev in place   3) drive across, wrapping around
+  const sc = Math.max(0.0001, d.s * easeOutBack(Math.min(t / 0.55, 1)));
+  truck.scale.setScalar(sc);
+  truck.position.z = -TRACK_Z * sc;   // keep near wheels on the traced outline while it grows
+  const driving = t > 1.2;
+  d.speed += ((driving ? d.cruise : 0) - d.speed) * Math.min(1, dt * (driving ? 1.4 : 4));
+  const dx = d.speed * dt;
+  truck.position.x += dx;
+  wheels.forEach(w => (w.rotation.z -= dx / d.s / WHEEL_R));
+
+  const k = driving ? d.speed / d.cruise : (t > 0.55 ? 0.7 : 0);
+  const f = driving ? 1 : 1.8;   // quicker shudder while revving
+  body.position.y = (Math.sin(t * 9 * f) * 0.06 + Math.sin(t * 3.7 * f) * 0.04) * k;
+  body.rotation.z = Math.sin(t * 4.3 * f) * 0.025 * k - (driving ? 0.03 * (1 - k) : 0);  // squat on launch
+  body.rotation.x = Math.sin(t * 5.1) * 0.015 * k;
+
+  const half = 3.4 * d.s;
+  if (truck.position.x - half > d.rightX) truck.position.x = d.leftX - half;
+}
+
+// =====================================================================
+// Launch / reset
+// =====================================================================
+function launch() {
+  if (launched) return;
+  launched = true;
+  clearTimeout(launchTimer); launchTimer = 0;
+  cursor = null; prevU = null;
+  traceCanvas.classList.add('hidden');
+  $('hud').classList.add('hidden');
+  $('launchBtn').disabled = true;
+
+  const c = toScreen({ x: 50, y: 34 });
+  const flash = $('flash');
+  flash.style.setProperty('--fx', `${c.x}px`);
+  flash.style.setProperty('--fy', `${c.y}px`);
+  flash.classList.remove('go'); void flash.offsetWidth; flash.classList.add('go');
+
+  spawnTruck();
+}
+
+function reset() {
+  clearTimeout(launchTimer); launchTimer = 0;
+  launched = false;
+  for (const p of paths) p.lit.fill(0);
+  litCount = 0;
+  sparks.length = 0;
+  prevU = null; cursor = null; lastVideoTime = -1;
+  truck.visible = false;
+  renderer.render(scene, cam);      // clear the 3D layer
+  traceCanvas.classList.remove('hidden');
+  $('hud').classList.remove('hidden');
+  $('launchBtn').disabled = false;
+  updateProgress();
+}
+
+$('launchBtn').addEventListener('click', launch);
+$('resetBtn').addEventListener('click', reset);
+
+// =====================================================================
+// Main loop + startup
+// =====================================================================
+let last = performance.now();
+function loop(now) {
+  requestAnimationFrame(loop);
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  detect(now);
+  drawTrace(dt);
+  if (launched) { updateTruck(dt); renderer.render(scene, cam); }
+}
+
+$('startBtn').addEventListener('click', async () => {
+  $('startMsg').textContent = '';
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error('Camera access needs HTTPS (or localhost). Open this page over https://.');
+    }
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false,
+    });
+    video.srcObject = stream;
+    await video.play();
+  } catch (err) {
+    $('startMsg').textContent = err.name === 'NotAllowedError'
+      ? 'Camera permission was denied. Allow it in your browser settings and try again.'
+      : (err.message || 'Could not open the camera.');
+    return;
+  }
+  $('start').style.display = 'none';
+  loadHands();
+});
+
+addEventListener('resize', layout);
+layout();
+updateProgress();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
